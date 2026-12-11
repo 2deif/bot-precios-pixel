@@ -1,0 +1,84 @@
+# Rastreo de precios de idealo.es: 05:00 y 17:00 (hora de Madrid).
+#
+# GitHub Actions programa sus cron en UTC, y Madrid es UTC+1 en invierno y
+# UTC+2 en verano. Por eso las 05:00 y 17:00 de Madrid caen a las 04:00 y
+# 16:00 UTC en invierno, y a las 03:00 y 15:00 UTC en verano. El cron dispara
+# las 4 horas candidatas (03, 04, 15 y 16 UTC) y la "puerta horaria" de abajo
+# deja pasar solo la que coincide con la hora de Madrid correcta en cada
+# época del año: exactamente 05:00 y 17:00 de Madrid todo el año.
+name: Rastreo precios idealo
+
+on:
+  schedule:
+    - cron: "0 3,4,15,16 * * *"
+  workflow_dispatch: # permite ejecutarlo a mano desde la pestaña Actions
+
+permissions:
+  contents: write # necesita subir commits con state.json
+
+concurrency:
+  group: tracker
+  cancel-in-progress: false
+
+jobs:
+  rastrear:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      # Puerta horaria Madrid. SOLO se aplica a las ejecuciones programadas
+      # (schedule); la ejecución manual (workflow_dispatch) siempre corre.
+      # En GitHub Actions un paso no puede "terminar el job" por sí solo, así
+      # que este paso publica una salida ('saltar') y los pasos siguientes la
+      # comprueban: si está fuera de ventana, se saltan y el job termina con
+      # éxito (verde).
+      - name: Puerta horaria Madrid
+        id: puerta
+        if: github.event_name == 'schedule'
+        run: |
+          HOUR=$(TZ=Europe/Madrid date +%H)
+          if [ "$HOUR" != "05" ] && [ "$HOUR" != "17" ]; then
+            echo "Fuera de ventana horaria (hora Madrid: $HOUR)"
+            echo "saltar=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Rastrear precios
+        if: steps.puerta.outputs.saltar != 'true'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python tracker.py
+
+      # Persistencia: GitHub Actions no conserva disco entre ejecuciones, así
+      # que el estado (state.json) se mantiene commiteándolo al repositorio.
+      # Se añade state.json ANTES de mirar el diff para que también se detecte
+      # un archivo NUEVO (untracked), que un git diff a secas no mostraría.
+      - name: Guardar estado (state.json)
+        if: steps.puerta.outputs.saltar != 'true'
+        run: |
+          git add state.json
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "Sin cambios en el estado; nada que subir."
+            exit 0
+          fi
+          git config user.name "bot-precios"
+          git config user.email "actions@github.com"
+          # Por si otra ejecución subió un commit mientras tanto:
+          git pull --rebase --autostash || true
+          git commit -m "Actualizar estado de precios"
+          if ! git push; then
+            # El push puede fallar por una carrera con el otro workflow
+            # (ambos commitean al mismo repositorio): reintentar tras rebase.
+            git pull --rebase --autostash || true
+            git push
+          fi
